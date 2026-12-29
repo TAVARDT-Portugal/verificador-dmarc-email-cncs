@@ -1,20 +1,92 @@
 #!/usr/bin/env python3
-import sys
-import re
 import json
 import ssl
 import subprocess
-import argparse
+import sys
 import urllib.request
+from urllib.parse import urlparse
+
+TOOL_URL = "https://tools.tavardt.com/pt/verificador-dmarc-email/"
+PORTAL_URL = "https://ag.tavardt.com/pt/"
+STR = {
+    "usage": "Utilização: python guardian.py <domínio> [--selector google] [--json] [--markdown] [--strict]",
+    "title": "TAVARDT: Auditor DMARC, SPF & DKIM ({norm_short})",
+    "target": "Domínio",
+    "score": "Pontuação",
+    "grade": "Nota",
+    "status": "Estado",
+    "ok": "PROTEGIDO (>= 80)",
+    "fail": "VULNERÁVEL A SPOOFING (< 80)",
+    "rec_h": "Recomendações",
+    "rec_ok": "Autenticação de correio eletrónico configurada com padrão defensivo.",
+    "web_lbl": "Verificação completa online",
+    "support_lbl": "Suporte corporativo e ciberdefesa",
+    "md_title": "Auditoria DMARC, SPF & DKIM ({norm_short})",
+    "col_proto": "Protocolo",
+    "col_status": "Estado",
+    "col_detail": "Registo / Detalhe",
+    "gen_by": "Gerado por",
+    "not_found": "Não encontrado",
+    "dmarc_missing": "Registo DMARC não encontrado. Domínio vulnerável a spoofing.",
+    "dmarc_quar": "Política p=quarantine ativa. Evolua para p=reject para bloqueio total.",
+    "dmarc_none": "Política p=none (apenas monitorização). Eleve para p=quarantine ou p=reject.",
+    "dmarc_rua": "Tag rua (relatórios agregados) em falta no registo DMARC.",
+    "spf_missing": "Registo SPF não encontrado.",
+    "spf_soft": "Qualificador ~all (softfail). Recomenda-se migrar para -all (hardfail).",
+    "spf_neut": "Qualificador ?all (neutro). Altere para -all.",
+    "spf_plus": "CRÍTICO: +all autoriza qualquer servidor na Internet a enviar em seu nome.",
+    "dkim_missing": "Chave DKIM não encontrada para o seletor \"{sel}\".",
+    "act_target": "Domínio ou URL para auditar registos DMARC, SPF e DKIM",
+    "act_sel": "Seletor DKIM a testar (ex.: google, selector1, default)",
+    "act_strict": "Falhar o workflow se a pontuação for inferior a 80",
+    "act_fmt": "Formato de saída: scorecard, markdown ou json",
+    "act_rep": "Relatório gerado pela auditoria",
+    "r_h1": "Auditor DMARC, SPF & DKIM ({norm_short})",
+    "r_s1": "1. Âmbito Técnico & Anti-Spoofing",
+    "r_s1_p": "Audita `v=DMARC1` (`p=reject`/`quarantine`/`rua`), `v=spf1` (`-all`) e chave pública `DKIM` via DNS-over-HTTPS (sem dependências externas).",
+    "r_s2": "2. Utilização Rápida (CLI Sem Dependências)",
+    "r_s3": "3. Automação no GitHub Actions (CI/CD)",
+    "r_s4": "4. Testes Automatizados",
+    "r_s5": "5. Perguntas Frequentes (FAQ Legal & Técnico)",
+    "r_links": "Ligações Úteis",
+    "r_l_tool": "Verificador Web Gratuito",
+    "r_l_portal": "Portal Corporativo",
+    "r_l_contact": "Contacto Técnico",
+    "r_lic": "Licença",
+    "r_lic_p": "Distribuído sob a Licença MIT. Consulte [LICENSE](LICENSE).",
+    "badge_lbl": "Diagnóstico Web",
+    "badge_url": "Diagn%C3%B3stico%20Web"
+}
+
+
+def normalize_domain(raw_input):
+    val = str(raw_input or "").strip().lower()
+    if "://" in val:
+        val = urlparse(val).hostname or val
+    val = val.split("/")[0].split(":")[0].strip(".")
+    return val
+
+
+def grade_from_score(score):
+    if score >= 95:
+        return "A+"
+    if score >= 85:
+        return "A"
+    if score >= 70:
+        return "B"
+    if score >= 50:
+        return "C"
+    if score >= 30:
+        return "D"
+    return "F"
+
 
 def query_txt_records(domain):
     records = []
     try:
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
         url = f"https://cloudflare-dns.com/dns-query?name={domain}&type=TXT"
-        req = urllib.request.Request(url, headers={"Accept": "application/dns-json", "User-Agent": "TAVARDT-Guardian"})
+        req = urllib.request.Request(url, headers={"Accept": "application/dns-json", "User-Agent": "TAVARDT-DMARC-Guardian/2.0"})
         with urllib.request.urlopen(req, context=ctx, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             for a in data.get("Answer", []):
@@ -33,14 +105,14 @@ def query_txt_records(domain):
         for line in raw.splitlines():
             line_str = line.strip()
             if "text =" in line_str:
-                val = line_str.split("text =", 1)[1].strip().strip('"')
-                records.append(val)
+                records.append(line_str.split("text =", 1)[1].strip().strip('"'))
             elif line_str.startswith('"') and line_str.endswith('"'):
                 records.append(line_str.strip('"'))
     except Exception:
         pass
 
     return records
+
 
 def parse_dmarc(records):
     for r in records:
@@ -54,16 +126,18 @@ def parse_dmarc(records):
             return {"raw": r, "tags": tags}
     return None
 
+
 def parse_spf(records):
     for r in records:
         if r.startswith("v=spf1") or "v=spf1 " in r:
             parts = r.split()
             qual = "none"
             for p in parts:
-                if p in ["-all", "~all", "?all", "+all"]:
+                if p in ("-all", "~all", "?all", "+all"):
                     qual = p
             return {"raw": r, "parts": parts, "qualifier": qual}
     return None
+
 
 def check_dkim(domain, selector):
     query = f"{selector}._domainkey.{domain}"
@@ -73,12 +147,13 @@ def check_dkim(domain, selector):
             return {"found": True, "raw": r, "query": query}
     return {"found": False, "raw": None, "query": query}
 
-def evaluate(dmarc, spf, dkim):
+
+def evaluate(domain, dmarc, spf, dkim, selector="google"):
     score = 0
     recs = []
 
     if not dmarc:
-        recs.append("Registo DMARC não encontrado. O domínio está vulnerável a usurpação de identidade.")
+        recs.append(STR["dmarc_missing"])
     else:
         tags = dmarc.get("tags", {})
         p = tags.get("p", "").lower()
@@ -86,99 +161,138 @@ def evaluate(dmarc, spf, dkim):
             score += 45
         elif p == "quarantine":
             score += 35
-            recs.append("Política DMARC em p=quarantine. Avance para p=reject para proteção total contra spoofing.")
-        elif p == "none":
-            score += 15
-            recs.append("Política DMARC configurada como p=none (modo monitorização). Recomenda-se transicionar para p=quarantine ou p=reject.")
+            recs.append(STR["dmarc_quar"])
         else:
-            recs.append("Política DMARC configurada como p=none (modo monitorização). Recomenda-se transicionar para p=quarantine ou p=reject.")
+            score += 15
+            recs.append(STR["dmarc_none"])
 
         if "rua" in tags:
             score += 10
         else:
-            recs.append("Endereço de relatórios agregados (rua) não definido no registo DMARC.")
+            recs.append(STR["dmarc_rua"])
 
     if not spf:
-        recs.append("Registo SPF não encontrado. Qualquer servidor pode enviar correio em nome do domínio.")
+        recs.append(STR["spf_missing"])
     else:
         qual = spf.get("qualifier", "")
         if qual == "-all":
             score += 30
         elif qual == "~all":
             score += 20
-            recs.append("Qualificador SPF configurado como ~all (softfail). Recomenda-se transicionar para -all (hardfail).")
+            recs.append(STR["spf_soft"])
         elif qual == "?all":
             score += 10
-            recs.append("Qualificador SPF configurado como ?all (neutro). Altere para -all ou ~all.")
+            recs.append(STR["spf_neut"])
         elif qual == "+all":
-            score += 0
-            recs.append("Qualificador SPF configurado como +all. Autoriza qualquer servidor na Internet a enviar mensagens.")
+            recs.append(STR["spf_plus"])
         else:
             score += 10
 
     if dkim and dkim.get("found"):
         score += 15
     else:
-        recs.append("Registo DKIM não localizado para o seletor especificado.")
+        recs.append(STR["dkim_missing"].format(sel=selector))
 
-    score = min(score, 100)
-    if score >= 85:
-        status = "Em Conformidade (Políticas Estritas Ativas)"
-    elif score >= 50:
-        status = "Atenção (Políticas Permissivas ou Incompletas)"
-    else:
-        status = "Crítico (Vulnerável a Usurpação e Spoofing)"
+    compliant = score >= 80
+    return {
+        "domain": domain,
+        "score": score,
+        "grade": grade_from_score(score),
+        "compliant": compliant,
+        "status": STR["ok"] if compliant else STR["fail"],
+        "dmarc": dmarc,
+        "spf": spf,
+        "dkim": dkim,
+        "recommendations": recs if recs else [STR["rec_ok"]],
+    }
 
-    return score, status, recs
 
-def main():
-    parser = argparse.ArgumentParser(description="TAVARDT Portugal: Auditor de Segurança de Correio (DMARC, SPF, DKIM)")
-    parser.add_argument("domain", help="Target domain to inspect")
-    parser.add_argument("-selector", "--selector", default="default", help="DKIM selector to verify")
-    parser.add_argument("-json", "--json", action="store_true", help="Output results in JSON format")
-    args = parser.parse_args()
-
-    domain = args.domain.strip()
+def audit_domain(raw_target, selector="google"):
+    domain = normalize_domain(raw_target)
     dmarc = parse_dmarc(query_txt_records(f"_dmarc.{domain}"))
     spf = parse_spf(query_txt_records(domain))
-    dkim = check_dkim(domain, args.selector)
-    score, status, recs = evaluate(dmarc, spf, dkim)
+    dkim = check_dkim(domain, selector)
+    return evaluate(domain, dmarc, spf, dkim, selector)
 
-    if args.json:
-        payload = {
-            "domain": domain,
-            "security_score": score,
-            "status": status,
-            "dmarc": dmarc,
-            "spf": spf,
-            "dkim": dkim,
-            "recommendations": recs
-        }
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
-        return
 
-    border = "=" * 76
-    print(border)
-    print(f" TAVARDT PORTUGAL: AUDITOR DE SEGURANÇA DE CORREIO (DMARC, SPF, DKIM)")
-    print(border)
-    print(f" Domain: {domain}")
-    print(f" Pontuação de Segurança: {score}/100")
-    print(f" Diagnóstico Geral: {status}")
-    print("-" * 76)
-    print(f" Registo DMARC: {dmarc['raw'] if dmarc else 'N/A'}")
-    print(f" Registo SPF: {spf['raw'] if spf else 'N/A'}")
-    print(f" Registo DKIM ({args.selector}): {dkim['raw'] if dkim.get('found') else 'N/A'}")
-    print("-" * 76)
-    print(f" Recomendações Técnicas:")
-    if recs:
-        for r in recs:
-            print(f"   * {r}")
+def format_markdown(report):
+    dmarc_str = report["dmarc"]["raw"] if report["dmarc"] else STR["not_found"]
+    spf_str = report["spf"]["raw"] if report["spf"] else STR["not_found"]
+    dkim_str = report["dkim"]["query"] if (report["dkim"] and report["dkim"].get("found")) else STR["not_found"]
+    lines = [
+        f"### Auditoria DMARC, SPF & DKIM (CNCS & RGPD Art. 32.º): {report['domain']}",
+        "",
+        f"**{STR['score']}:** `{report['score']}/100` (**{STR['grade']} {report['grade']}**) | **{STR['status']}:** `{report['status']}`",
+        "",
+        f"| {STR['col_proto']} | {STR['col_status']} | {STR['col_detail']} |",
+        "| :--- | :---: | :--- |",
+        f"| DMARC | {'OK' if report['dmarc'] else 'FAIL'} | `{dmarc_str}` |",
+        f"| SPF | {'OK' if report['spf'] else 'FAIL'} | `{spf_str}` |",
+        f"| DKIM | {'OK' if (report['dkim'] and report['dkim'].get('found')) else 'FAIL'} | `{dkim_str}` |",
+        "",
+        f"> {STR['gen_by']} `https://github.com/TAVARDT-Portugal/verificador-dmarc-email-cncs` | {STR['web_lbl']}: {TOOL_URL}",
+    ]
+    return "\n".join(lines)
+
+
+def print_scorecard(report):
+    filled = round(report["score"] / 5)
+    bar = "#" * filled + "-" * (20 - filled)
+    print("")
+    print("============================================================================")
+    print("  TAVARDT: Auditor DMARC, SPF & DKIM (CNCS & RGPD Art. 32.º)")
+    print("============================================================================")
+    print(f"  {STR['target']}: {report['domain']}")
+    print(f"  {STR['score']}:  [{bar}] {report['score']}/100 ({STR['grade']} {report['grade']})")
+    print(f"  {STR['status']}: {report['status']}")
+    print("----------------------------------------------------------------------------")
+    print(f"  DMARC: {report['dmarc']['raw'] if report['dmarc'] else STR['not_found']}")
+    print(f"  SPF:   {report['spf']['raw'] if report['spf'] else STR['not_found']}")
+    print(f"  DKIM:  {report['dkim']['query'] if (report['dkim'] and report['dkim'].get('found')) else STR['not_found']}")
+    print("----------------------------------------------------------------------------")
+    print(f"  {STR['rec_h']}:")
+    for rec in report["recommendations"]:
+        print(f"    * {rec}")
+    print(f"  {STR['web_lbl']}: {TOOL_URL}")
+    print(f"  {STR['support_lbl']}: {PORTAL_URL}")
+    print("============================================================================")
+    print("")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or "-h" in args or "--help" in args:
+        print(STR["usage"])
+        sys.exit(0)
+
+    selector = "google"
+    target = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--selector", "-s") and i + 1 < len(args):
+            selector = args[i + 1]
+            i += 2
+            continue
+        if not a.startswith("-") and target is None:
+            target = a
+        i += 1
+
+    if not target:
+        print(STR["usage"])
+        sys.exit(1)
+
+    report = audit_domain(target, selector=selector)
+    if "--json" in args:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    elif "--markdown" in args:
+        print(format_markdown(report))
     else:
-        print(f"   * Configuração robusta. Nenhuma vulnerabilidade crítica identificada.")
-    print(border)
+        print_scorecard(report)
+
+    if "--strict" in args and not report["compliant"]:
+        sys.exit(1)
+
 
 if __name__ == "__main__":
-    if len(sys.argv) == 1:
-        print("Usage: python guardian.py <domain> [--selector <name>] [--json]")
-        sys.exit(1)
     main()
