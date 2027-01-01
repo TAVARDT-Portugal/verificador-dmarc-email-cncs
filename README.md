@@ -104,4 +104,4 @@ Use `strict: "true"` para falhar o workflow caso o domínio fique abaixo de 80/1
 
 Distribuído sob a Licença MIT. Consulte [LICENSE](LICENSE).
 
-© 2026 TAVARDT.
+© 2027 TAVARDT.
